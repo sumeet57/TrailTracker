@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+*.log
+.DS_Store
+
+# Bubblewrap / Android build output — never commit the keystore
+twa/android.keystore
+twa/app/
+twa/build/
+twa/*.apk
+twa/*.aab
+twa/.gradle/
