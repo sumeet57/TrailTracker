@@ -25,6 +25,7 @@ export default function App() {
       <Route path="/signup" element={<PublicOnly><AuthPage mode="signup" /></PublicOnly>} />
       <Route path="/" element={<Protected><Home /></Protected>} />
       <Route path="/track" element={<Protected><Tracking /></Protected>} />
+      <Route path="/trails/local/:clientId" element={<Protected><TrailDetail /></Protected>} />
       <Route path="/trails/:id" element={<Protected><TrailDetail /></Protected>} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

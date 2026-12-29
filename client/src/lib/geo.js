@@ -19,62 +19,112 @@ export function pathDistance(points) {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Recording filter                                                   */
+/*  Position filter + recording rules                                  */
 /* ------------------------------------------------------------------ */
 
 export const RECORDING = {
-  MAX_ACCURACY: 25, // m — ignore fixes worse than this (cell/wifi guesses, cold GPS)
-  MIN_DISTANCE: 5, // m — never store points closer than this
-  ACCURACY_FACTOR: 0.6, // a move must also exceed 60% of the current accuracy radius
+  MAX_ACCURACY: 20, // m — ignore raw fixes worse than this (cell/wifi guesses, cold GPS)
+  START_ACCURACY: 15, // m — the very first point needs a tighter fix
+  WARMUP_FIXES: 3, // filter must have seen this many good fixes before the first point
+  MIN_DISTANCE: 6, // m — never store points closer than this
+  ACCURACY_FACTOR: 0.7, // a move must also exceed 70% of the filtered accuracy radius
+  STILL_FACTOR: 2.5, // threshold multiplier while the accelerometer says the phone is not moving
   MAX_SPEED: 70, // m/s (~250 km/h) — anything faster is a GPS jump
 };
 
 /**
- * Light smoothing: accuracy-weighted average (1/acc²) of the last few good fixes.
- * Removes most side-to-side GPS wobble while adding only ~1 s of lag.
- * `buffer` is mutated (keeps the last `size` fixes).
- * Returns null for an outlier (impossible jump) so it never pollutes the average.
+ * 1-D-per-axis Kalman filter for GPS fixes.
+ *
+ * Each fix is weighted by its own reported accuracy, and the estimate is allowed
+ * to "drift" only as fast as the person can plausibly move (derived from the
+ * device-reported speed). Standing still → heavy smoothing, so the dot stops
+ * wandering; walking → light smoothing, so there's almost no lag.
+ *
+ * The SAME filtered position drives the blue dot, the camera, the drawn trail
+ * and what gets stored, so they can never disagree.
  */
-export function smoothFix(buffer, fix, size = 3) {
-  if (fix.acc == null || fix.acc > RECORDING.MAX_ACCURACY) return fix;
-  const last = buffer[buffer.length - 1];
-  if (last) {
-    const dt = (fix.t - last.t) / 1000;
-    // A long gap means the old fixes describe somewhere else — start over.
-    if (dt > 5) buffer.length = 0;
-    else if (dt > 0 && haversine(last, fix) / dt > RECORDING.MAX_SPEED) return null;
+export class PositionFilter {
+  constructor() { this.reset(); }
+
+  reset() {
+    this.s = null;
+    this.bad = 0;
   }
-  buffer.push(fix);
-  if (buffer.length > size) buffer.shift();
-  let w = 0, lat = 0, lng = 0;
-  for (const f of buffer) {
-    const k = 1 / Math.max(f.acc, 1) ** 2;
-    w += k;
-    lat += f.lat * k;
-    lng += f.lng * k;
+
+  /** Returns the filtered fix, or null if the raw fix was rejected as an outlier. */
+  update(fix) {
+    const acc = Math.max(fix.acc ?? 50, 3); // never trust a claimed accuracy below 3 m
+    const s = this.s;
+
+    const init = () => {
+      this.s = { lat: fix.lat, lng: fix.lng, v: acc * acc, t: fix.t, n: 1 };
+      this.bad = 0;
+      return this.out(fix);
+    };
+
+    if (!s) return init();
+    const dt = (fix.t - s.t) / 1000;
+    if (dt <= 0) return null;
+    if (dt > 15) return init(); // long gap: the old estimate describes somewhere else
+
+    // Impossible jump → drop it. If it keeps "jumping" it is real, so start over there.
+    if (haversine(s, fix) / dt > RECORDING.MAX_SPEED) {
+      if (++this.bad > 3) return init();
+      return null;
+    }
+    this.bad = 0;
+
+    const q = fix.speed != null ? Math.max(1, fix.speed * 1.5) : 3; // process noise, m/s
+    s.v += dt * q * q;
+    const k = s.v / (s.v + acc * acc);
+    s.lat += k * (fix.lat - s.lat);
+    s.lng += k * (fix.lng - s.lng);
+    s.v = (1 - k) * s.v;
+    s.t = fix.t;
+    s.n += 1;
+    return this.out(fix);
   }
-  return { ...fix, lat: lat / w, lng: lng / w };
+
+  out(fix) {
+    const s = this.s;
+    return {
+      ...fix,
+      lat: s.lat,
+      lng: s.lng,
+      acc: Math.max(Math.sqrt(s.v), 3), // filtered accuracy (what the halo shows)
+      rawAcc: fix.acc, // what the phone claimed for this single fix
+      n: s.n,
+    };
+  }
 }
 
 /**
- * Decides whether a new GPS fix should be stored.
+ * Decides whether a (filtered) fix should be stored.
  * `prev` is the last *stored* point (not the last fix), so small jitter never
  * accumulates into fake distance, while slow genuine movement still adds up
  * until it crosses the threshold.
  *
+ * opts.still → the accelerometer says the phone is not moving at all.
  * Returns { ok: boolean, reason?: string }
  */
-export function shouldRecord(prev, fix, cfg = RECORDING) {
-  // (Freshness is guaranteed by watchPosition's maximumAge: 0.)
-  if (fix.acc == null || fix.acc > cfg.MAX_ACCURACY) return { ok: false, reason: 'accuracy' };
-  if (!prev) return { ok: true };
+export function shouldRecord(prev, fix, opts = {}, cfg = RECORDING) {
+  const raw = fix.rawAcc ?? fix.acc;
+  if (raw == null || raw > cfg.MAX_ACCURACY) return { ok: false, reason: 'accuracy' };
+
+  if (!prev) {
+    // Wait for a settled, accurate start so the trail doesn't begin with an offset.
+    return raw <= cfg.START_ACCURACY && (fix.n ?? 99) >= cfg.WARMUP_FIXES
+      ? { ok: true }
+      : { ok: false, reason: 'warmup' };
+  }
 
   const d = haversine(prev, fix);
-  const threshold = Math.max(cfg.MIN_DISTANCE, fix.acc * cfg.ACCURACY_FACTOR);
+  let threshold = Math.max(cfg.MIN_DISTANCE, fix.acc * cfg.ACCURACY_FACTOR);
+  if (opts.still) threshold *= cfg.STILL_FACTOR;
   if (d < threshold) return { ok: false, reason: 'stationary' };
 
   // Device says it's standing still and the "move" is within its error radius → jitter.
-  if (fix.speed != null && fix.speed < 0.3 && d < fix.acc) return { ok: false, reason: 'stationary' };
+  if (fix.speed != null && fix.speed < 0.3 && d < raw) return { ok: false, reason: 'stationary' };
 
   const dt = (fix.t - prev.t) / 1000;
   if (dt <= 0) return { ok: false, reason: 'time' };

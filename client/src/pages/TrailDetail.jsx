@@ -1,5 +1,9 @@
 import { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext.jsx';
+import { getPendingTrail, removePendingTrail } from '../lib/trailStore.js';
+import { describeLocalTrail } from '../lib/localTrail.js';
+import { syncPendingTrails } from '../lib/sync.js';
 import { api } from '../api/client.js';
 import TrailMap from '../components/TrailMap.jsx';
 import Sheet from '../components/Sheet.jsx';
@@ -11,7 +15,9 @@ import { useElementHeight } from '../hooks/useElementHeight.js';
 import { formatDateTime, formatDistance, formatDuration, formatSpeed } from '../lib/geo.js';
 
 export default function TrailDetail() {
-  const { id } = useParams();
+  const { id, clientId } = useParams();
+  const isLocal = !!clientId; // a finished trail that only exists on this phone so far
+  const { user } = useAuth();
   const navigate = useNavigate();
   const [trail, setTrail] = useState(null);
   const [error, setError] = useState('');
@@ -26,12 +32,18 @@ export default function TrailDetail() {
   const { position } = useGeolocation();
 
   useEffect(() => {
+    if (isLocal) {
+      const t = getPendingTrail(clientId);
+      if (t) setTrail(describeLocalTrail(t));
+      else setError('This trail is no longer on this phone. It may already have been saved to your account.');
+      return undefined;
+    }
     const ctrl = new AbortController();
     api(`/trails/${id}`, { signal: ctrl.signal })
       .then(({ trail: t }) => setTrail(t))
       .catch((err) => err.name !== 'AbortError' && setError(err.message));
     return () => ctrl.abort();
-  }, [id]);
+  }, [id, clientId, isLocal]);
 
   const rename = async () => {
     const name = draftName.trim();
@@ -49,9 +61,31 @@ export default function TrailDetail() {
     }
   };
 
+  const saveLocal = async () => {
+    setActionError('');
+    if (!navigator.onLine) {
+      setActionError("You're offline. Connect to the internet, then try again. The trail is safe on this phone.");
+      return;
+    }
+    setBusy(true);
+    const res = await syncPendingTrails(user?.id);
+    const saved = res.uploaded.find((t) => t.clientId === clientId);
+    if (saved) {
+      navigate(`/trails/${saved.id}`, { replace: true });
+      return;
+    }
+    setBusy(false);
+    setActionError(res.offline ? "Couldn't reach the server. The trail is still safe on this phone." : `Couldn't save: ${res.error || 'server error'}`);
+  };
+
   const remove = async () => {
     setBusy(true);
     setActionError('');
+    if (isLocal) {
+      removePendingTrail(clientId);
+      navigate('/', { replace: true });
+      return;
+    }
     try {
       await api(`/trails/${id}`, { method: 'DELETE' });
       navigate('/', { replace: true });
@@ -120,7 +154,20 @@ export default function TrailDetail() {
             </div>
           </div>
 
-          {expanded && (
+          {isLocal && (
+            <div className="banner banner--warn banner--col">
+              <span>Only on this phone — not saved to your account yet.</span>
+              {actionError && <span className="form-error">{actionError}</span>}
+              <button className="btn btn--primary btn--block" onClick={saveLocal} disabled={busy}>
+                {busy ? <Spinner size={18} /> : 'Save to account'}
+              </button>
+              <button className="btn btn--danger-ghost btn--block" onClick={() => { setActionError(''); setDeleteOpen(true); }} disabled={busy}>
+                Delete from this phone
+              </button>
+            </div>
+          )}
+
+          {!isLocal && expanded && (
             <>
               <div className="stats">
                 <div className="stat">
@@ -152,7 +199,7 @@ export default function TrailDetail() {
               </div>
             </>
           )}
-          {!expanded && (
+          {!isLocal && !expanded && (
             <button className="link-btn" onClick={() => setExpanded(true)}>More details</button>
           )}
         </Sheet>
@@ -171,7 +218,11 @@ export default function TrailDetail() {
       </Modal>
 
       <Modal open={deleteOpen} onClose={() => !busy && setDeleteOpen(false)} title="Delete this trail?">
-        <p className="muted modal__text">This permanently removes the trail and its recorded path.</p>
+        <p className="muted modal__text">
+          {isLocal
+            ? 'This trail is only on this phone and has not been saved to your account. Deleting it cannot be undone.'
+            : 'This permanently removes the trail and its recorded path.'}
+        </p>
         {actionError && <p className="form-error">{actionError}</p>}
         <button className="btn btn--danger btn--block" onClick={remove} disabled={busy}>
           {busy ? <Spinner size={18} /> : 'Delete'}

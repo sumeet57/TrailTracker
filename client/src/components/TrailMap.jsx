@@ -43,6 +43,7 @@ export default function TrailMap({
   const endMarkerRef = useRef(null);
   const needleRef = useRef(null);
   const firstFixRef = useRef(false);
+  const glideRef = useRef({ raf: 0, cur: null });
   const fittedRef = useRef(false);
   const prevModeRef = useRef(initialMode);
 
@@ -55,10 +56,22 @@ export default function TrailMap({
   }, []);
   const [rotated, setRotated] = useState(false);
 
+  // Direction you face: while actually travelling, the GPS course (true north, and
+  // right even if the phone is in a pocket); when slow or still, the phone's compass.
   const compass = useHeading(true);
-  // No compass? Fall back to GPS course while actually moving.
-  const heading =
-    compass ?? (position && position.speed > 1 && position.heading != null ? position.heading : null);
+  const [course, setCourse] = useState(null);
+  useEffect(() => {
+    if (position && position.speed != null && position.speed > 1.2 && position.heading != null) {
+      setCourse((prev) => {
+        if (prev == null) return position.heading;
+        const diff = ((position.heading - prev + 540) % 360) - 180;
+        return (prev + diff * 0.5 + 360) % 360;
+      });
+    } else {
+      setCourse(null);
+    }
+  }, [position]);
+  const heading = course ?? compass;
 
   const posRef = useRef(position);
   posRef.current = position;
@@ -76,7 +89,7 @@ export default function TrailMap({
     if (!map || !p || m === 'free') return;
     const cam = {
       center: [p.lng, p.lat],
-      duration: opts.duration ?? 600,
+      duration: opts.duration ?? 900, // ≈ GPS interval, same as the dot's glide, so they move together
       easing: opts.easing ?? ((t) => t),
       essential: true,
     };
@@ -86,9 +99,33 @@ export default function TrailMap({
     map.easeTo(cam);
   }, []);
 
+  // Slide the blue dot smoothly between fixes instead of teleporting (like Google Maps).
+  const glideTo = useCallback((lng, lat) => {
+    const marker = userMarkerRef.current;
+    const g = glideRef.current;
+    if (!marker) return;
+    cancelAnimationFrame(g.raf);
+    if (!g.cur) {
+      g.cur = [lng, lat];
+      marker.setLngLat(g.cur);
+      return;
+    }
+    const from = g.cur;
+    const to = [lng, lat];
+    const t0 = performance.now();
+    const step = (now) => {
+      const k = Math.min(1, (now - t0) / 900);
+      g.cur = [from[0] + (to[0] - from[0]) * k, from[1] + (to[1] - from[1]) * k];
+      marker.setLngLat(g.cur);
+      if (k < 1) g.raf = requestAnimationFrame(step);
+    };
+    g.raf = requestAnimationFrame(step);
+  }, []);
+
   /* ---------------- map lifecycle ---------------- */
 
   useEffect(() => {
+    glideRef.current.cur = null;
     const p = posRef.current;
     const r0 = routeRef.current[0];
     const start = p || r0;
@@ -178,6 +215,7 @@ export default function TrailMap({
 
     mapRef.current = map;
     return () => {
+      cancelAnimationFrame(glideRef.current.raf);
       map.remove();
       mapRef.current = null;
       setLoaded(false);
@@ -197,8 +235,12 @@ export default function TrailMap({
     const marker = userMarkerRef.current;
     if (!map || !marker || !position) return;
 
-    marker.setLngLat([position.lng, position.lat]);
-    if (!marker.getElement().isConnected) marker.addTo(map);
+    if (!marker.getElement().isConnected) {
+      marker.setLngLat([position.lng, position.lat]).addTo(map);
+      glideRef.current.cur = [position.lng, position.lat];
+    } else {
+      glideTo(position.lng, position.lat);
+    }
     if (loaded) {
       map.getSource('accuracy')?.setData(
         position.acc ? circlePolygon(position.lng, position.lat, position.acc) : EMPTY
@@ -213,7 +255,7 @@ export default function TrailMap({
       return;
     }
     followCamera();
-  }, [position, loaded, followCamera]);
+  }, [position, loaded, followCamera, glideTo]);
 
   /* ---------------- heading ---------------- */
 

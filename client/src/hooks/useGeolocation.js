@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
+import { PositionFilter } from '../lib/geo.js';
 
 const OPTIONS = { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 };
 
 function describe(err) {
   switch (err.code) {
-    case 1: return { code: 'denied', message: 'Location permission is blocked. Allow location access for this app in your browser or phone settings.' };
+    case 1: return { code: 'denied', message: 'Location permission is blocked. Allow "Precise" location for this app in your phone settings.' };
     case 2: return { code: 'unavailable', message: 'Location unavailable. Turn on GPS / location services.' };
     case 3: return { code: 'timeout', message: 'Still searching for GPS signal…' };
     default: return { code: 'unknown', message: 'Could not get your location.' };
@@ -12,17 +13,25 @@ function describe(err) {
 }
 
 /**
- * Continuous high-accuracy location (GPS). Every fix is passed to `onFix`
- * (kept in a ref, so the watch never restarts because of a new callback).
+ * Continuous high-accuracy GPS.
+ *
+ * Every raw fix is run through a Kalman filter (see PositionFilter). The hook
+ * returns — and passes to `onFix` — the FILTERED position, so whatever is drawn
+ * (blue dot, accuracy halo, trail) and whatever is recorded all agree.
+ * `raw` is the untouched latest fix, for diagnostics.
+ *
  * The watch is restarted when the app returns to the foreground, because some
  * mobile browsers silently stall `watchPosition` after being backgrounded.
  */
 export function useGeolocation({ enabled = true, onFix } = {}) {
   const [position, setPosition] = useState(null);
+  const [raw, setRaw] = useState(null);
   const [error, setError] = useState(null);
   const [restartKey, setRestartKey] = useState(0);
   const onFixRef = useRef(onFix);
   onFixRef.current = onFix;
+  const filterRef = useRef(null);
+  if (!filterRef.current) filterRef.current = new PositionFilter();
 
   useEffect(() => {
     const onVis = () => { if (document.visibilityState === 'visible') setRestartKey((k) => k + 1); };
@@ -47,14 +56,17 @@ export function useGeolocation({ enabled = true, onFix } = {}) {
           lat: c.latitude,
           lng: c.longitude,
           acc: c.accuracy,
-          alt: c.altitude,
-          heading: Number.isFinite(c.heading) ? c.heading : null,
+          alt: Number.isFinite(c.altitude) ? c.altitude : null,
+          heading: Number.isFinite(c.heading) ? c.heading : null, // GPS course, true north
           speed: Number.isFinite(c.speed) ? c.speed : null,
           t: ts,
         };
-        setPosition(fix);
+        setRaw(fix);
         setError(null);
-        onFixRef.current?.(fix);
+        const filtered = filterRef.current.update(fix);
+        if (!filtered) return; // outlier
+        setPosition(filtered);
+        onFixRef.current?.(filtered);
       },
       (err) => setError(describe(err)),
       OPTIONS
@@ -62,5 +74,5 @@ export function useGeolocation({ enabled = true, onFix } = {}) {
     return () => navigator.geolocation.clearWatch(id);
   }, [enabled, restartKey]);
 
-  return { position, error };
+  return { position, raw, error };
 }

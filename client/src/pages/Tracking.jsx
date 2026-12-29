@@ -5,19 +5,26 @@ import Sheet from '../components/Sheet.jsx';
 import Modal from '../components/Modal.jsx';
 import Spinner from '../components/Spinner.jsx';
 import { IconBack, IconStop } from '../components/Icons.jsx';
+import { useAuth } from '../context/AuthContext.jsx';
 import { useGeolocation } from '../hooks/useGeolocation.js';
+import { useStillness } from '../hooks/useMotion.js';
 import { useWakeLock } from '../hooks/useWakeLock.js';
+import { useOnline } from '../hooks/useOnline.js';
 import { useElementHeight } from '../hooks/useElementHeight.js';
 import {
-  RECORDING, defaultTrailName, formatClock, formatDistance, formatSpeed, haversine, pathDistance, shouldRecord, smoothFix,
+  RECORDING, defaultTrailName, formatClock, formatDistance, formatSpeed, haversine, pathDistance, shouldRecord,
 } from '../lib/geo.js';
 import {
   addPendingTrail, appendPoint, clearActiveTrail, getActiveTrail, startActiveTrail,
 } from '../lib/trailStore.js';
 import { syncPendingTrails } from '../lib/sync.js';
 
+const buzz = (pattern) => { try { navigator.vibrate?.(pattern); } catch { /* unsupported */ } };
+
 export default function Tracking() {
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const online = useOnline();
   const [trail] = useState(() => getActiveTrail() || startActiveTrail());
   const [points, setPoints] = useState(trail.points);
   const [distance, setDistance] = useState(() => pathDistance(trail.points));
@@ -31,21 +38,24 @@ export default function Tracking() {
 
   const lastRef = useRef(trail.points[trail.points.length - 1] || null);
   const finishedRef = useRef(false);
-  const smoothBufRef = useRef([]);
+  const stillRef = useStillness(true); // accelerometer: is the phone physically moving?
   const [sheetRef, sheetH] = useElementHeight();
 
-  /* Every GPS fix comes through here; only meaningful movement is stored. */
-  const onFix = useCallback((raw) => {
+  /*
+   * Every GPS fix arrives here ALREADY filtered (Kalman) by useGeolocation, so the
+   * stored points are exactly what the blue dot and drawn line show.
+   * Recording never touches the network, so it works the same online or offline.
+   */
+  const onFix = useCallback((fix) => {
     if (finishedRef.current) return;
-    const fix = smoothFix(smoothBufRef.current, raw);
-    if (!fix || !shouldRecord(lastRef.current, fix).ok) return;
-    const p = { lat: fix.lat, lng: fix.lng, alt: fix.alt ?? null, acc: fix.acc, t: fix.t };
+    if (!shouldRecord(lastRef.current, fix, { still: stillRef.current }).ok) return;
+    const p = { lat: fix.lat, lng: fix.lng, alt: fix.alt ?? null, acc: Math.round(fix.acc * 10) / 10, t: fix.t };
     const prev = lastRef.current;
     lastRef.current = p;
     if (!appendPoint(p)) setStorageFull(true);
     if (prev) setDistance((d) => d + haversine(prev, p));
     setPoints((list) => [...list, p]);
-  }, []);
+  }, [stillRef]);
 
   const { position, error } = useGeolocation({ onFix });
   useWakeLock(true);
@@ -55,22 +65,23 @@ export default function Tracking() {
     return () => clearInterval(id);
   }, []);
 
+  const rawAcc = position ? position.rawAcc ?? position.acc : null;
+  const gpsGood = rawAcc != null && rawAcc <= RECORDING.MAX_ACCURACY;
+
   // Draw the line all the way to the blue dot, like Google Maps does.
   const displayRoute = useMemo(() => {
-    if (position && position.acc <= RECORDING.MAX_ACCURACY && points.length) {
-      return [...points, { lat: position.lat, lng: position.lng }];
-    }
+    if (position && gpsGood && points.length) return [...points, { lat: position.lat, lng: position.lng }];
     return points;
-  }, [points, position]);
+  }, [points, position, gpsGood]);
 
   const elapsed = (now - trail.startedAt) / 1000;
   const speed = position?.speed != null ? position.speed : null;
-  const gpsGood = position && position.acc <= RECORDING.MAX_ACCURACY;
 
   let status;
   if (error?.code === 'denied') status = { tone: 'bad', text: 'Location blocked' };
   else if (!position) status = { tone: 'wait', text: 'Finding GPS…' };
-  else if (!gpsGood) status = { tone: 'wait', text: `Weak GPS ±${Math.round(position.acc)} m` };
+  else if (!gpsGood) status = { tone: 'wait', text: `Weak GPS ±${Math.round(rawAcc)} m` };
+  else if (points.length === 0) status = { tone: 'wait', text: `Locking precise start · ±${Math.round(position.acc)} m` };
   else status = { tone: 'ok', text: `Recording · ±${Math.round(position.acc)} m` };
 
   /* ---------------- finishing ---------------- */
@@ -84,39 +95,61 @@ export default function Tracking() {
       return;
     }
     setSaving(true);
-    finishedRef.current = true;
+    finishedRef.current = true; // stop recording while we save
+    buzz(60);
+
     const payload = {
       clientId: trail.clientId,
+      owner: user?.id,
       name: name.trim() || defaultTrailName(trail.startedAt),
       startedAt: new Date(trail.startedAt).toISOString(),
       endedAt: new Date().toISOString(),
       points: pts,
     };
 
-    // Queue locally first so nothing is lost if the upload fails.
+    // 1) Always keep a copy on the device first, so nothing can be lost.
     let queued = addPendingTrail(payload);
     if (!queued) {
       clearActiveTrail(); // free up storage, then retry
       queued = addPendingTrail(payload);
     }
-    if (queued) clearActiveTrail();
-
-    const { uploaded } = await syncPendingTrails();
-    const saved = uploaded.find((t) => t.clientId === trail.clientId);
-    if (saved) {
-      navigate(`/trails/${saved.id}`, { replace: true });
-    } else if (queued) {
-      navigate('/', { replace: true, state: { notice: 'No connection — trail saved on this device and will upload automatically.' } });
-    } else {
+    if (!queued) {
       finishedRef.current = false;
       setSaving(false);
-      setEndError('Could not save the trail. Check your connection and try again.');
+      setEndError('This phone has no free storage left, so the trail could not be kept. Free up space and try again.');
+      return;
+    }
+    clearActiveTrail();
+
+    // 2) Saving to the account needs internet. No internet → keep it on the device and say so.
+    if (!navigator.onLine) {
+      navigate('/', {
+        replace: true,
+        state: { notice: "You're offline, so this trail is kept on your phone. Open the app when you have internet and tap Save." },
+      });
+      return;
+    }
+
+    const result = await syncPendingTrails(user?.id);
+    const saved = result.uploaded.find((t) => t.clientId === trail.clientId);
+    if (saved) {
+      navigate(`/trails/${saved.id}`, { replace: true });
+    } else {
+      navigate('/', {
+        replace: true,
+        state: {
+          notice: result.offline
+            ? "Couldn't reach the server, so this trail is kept on your phone. Tap Save when your connection is back."
+            : `Couldn't save to your account (${result.error || 'server error'}). It's kept on your phone — tap Save to try again.`,
+        },
+      });
     }
   };
 
   const discard = () => {
     finishedRef.current = true;
     clearActiveTrail();
+    buzz([40, 40, 40]);
     navigate('/', { replace: true });
   };
 
@@ -139,6 +172,7 @@ export default function Tracking() {
         <div className={`status-pill status-pill--${status.tone}`}>
           <span className="status-pill__dot" />
           {status.text}
+          {!online && <span className="status-pill__tag">Offline</span>}
         </div>
         <span className="map-topbar__spacer" />
       </div>
@@ -167,7 +201,11 @@ export default function Tracking() {
         <button className="btn btn--dark btn--block btn--lg" onClick={() => { setEndError(''); setEndOpen(true); }}>
           <IconStop /> End trail
         </button>
-        <p className="sheet__hint muted">Keep this screen open while tracking — the screen stays on automatically.</p>
+        <p className="sheet__hint muted">
+          {online
+            ? 'Keep this screen open while tracking — the screen stays on automatically.'
+            : 'No internet — GPS keeps recording. You can save the trail to your account later.'}
+        </p>
       </Sheet>
 
       <Modal open={endOpen} onClose={() => !saving && setEndOpen(false)} title="Finish trail?">
@@ -178,10 +216,15 @@ export default function Tracking() {
           <span>Trail name</span>
           <input value={name} onChange={(e) => setName(e.target.value)} maxLength={120} />
         </label>
+        {!online && (
+          <p className="banner banner--warn">
+            You're offline. The trail will be kept on this phone — open the app with internet and tap Save to add it to your account.
+          </p>
+        )}
         {endError && <p className="form-error">{endError}</p>}
 
         <button className="btn btn--primary btn--block" onClick={save} disabled={saving}>
-          {saving ? <Spinner size={18} /> : 'Save trail'}
+          {saving ? <Spinner size={18} /> : online ? 'Save trail' : 'Keep on this phone'}
         </button>
         <button className="btn btn--ghost btn--block" onClick={() => setEndOpen(false)} disabled={saving}>
           Keep recording

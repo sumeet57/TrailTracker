@@ -64,18 +64,32 @@ export function clearActiveTrail() {
   try { localStorage.removeItem(ACTIVE_KEY); } catch { /* ignore */ }
 }
 
-/* ---------------- pending uploads ---------------- */
+/* ---------------- finished trails waiting to be saved to the account ---------------- */
+// Each entry is the upload payload plus { owner: userId, lastError? }.
+// `owner` keeps one person's unsaved trails from being uploaded by someone else
+// who logs in on the same phone.
 
-export function getPendingTrails() {
-  return read(PENDING_KEY) || [];
+const readAll = () => read(PENDING_KEY) || [];
+
+export function getPendingTrails(owner) {
+  const all = readAll();
+  return owner ? all.filter((t) => !t.owner || t.owner === owner) : all;
+}
+
+export function getPendingTrail(clientId) {
+  return readAll().find((t) => t.clientId === clientId) || null;
 }
 
 export function addPendingTrail(trail) {
-  const list = getPendingTrails().filter((t) => t.clientId !== trail.clientId);
+  const list = readAll().filter((t) => t.clientId !== trail.clientId);
   list.push(trail);
   return write(PENDING_KEY, list);
 }
 
+export function setPendingError(clientId, message) {
+  write(PENDING_KEY, readAll().map((t) => (t.clientId === clientId ? { ...t, lastError: message } : t)));
+}
+
 export function removePendingTrail(clientId) {
-  write(PENDING_KEY, getPendingTrails().filter((t) => t.clientId !== clientId));
+  write(PENDING_KEY, readAll().filter((t) => t.clientId !== clientId));
 }
